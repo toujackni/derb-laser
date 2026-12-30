@@ -1,15 +1,15 @@
 // Règles du jeu. Tourne chez l'hôte : c'est lui qui valide tirs, dégâts, scores.
 import { BINS, distance, normalize } from './color.js';
-import { ARMS, ORDER, SPOTS, damage } from './arms.js';
+import { ARMS, SPOTS, ROUND, damage, lootAt } from './arms.js';
 export const MAX = 12, HP = 100, ARMOR = 50, MEDS = 3, HEAL = 50, REFILL = 60000, RESPAWN = 6000, SHIELD = 2000, CLOSE = .38, SAME = .42;
 export const SIZE = { solo: 1, duo: 2, squad: 4 };
 const clean = s => String(s ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, '').trim().slice(0, 12);
 
 export class Host {
-  constructor(out) { this.out = out; this.p = []; this.ph = 'lobby'; this.mode = 'solo'; this.dur = 10; this.lives = 1; this.spots = []; this.out_ = 0; this.endAt = 0; this.next = 1; this.timers = new Set(); this.gid = 0; }
+  constructor(out) { this.out = out; this.p = []; this.ph = 'lobby'; this.mode = 'solo'; this.dur = 10; this.lives = 1; this.spots = []; this.seed = 1; this.out_ = 0; this.endAt = 0; this.next = 1; this.timers = new Set(); this.gid = 0; }
   later(fn, ms) { const g = this.gid, t = setTimeout(() => { this.timers.delete(t); if (g === this.gid) fn(); }, ms); this.timers.add(t); }
   state() {
-    return { t: 'state', ph: this.ph, mode: this.mode, dur: this.dur, lives: this.lives, left: Math.max(0, this.endAt - Date.now()), issue: this.issue(),
+    return { t: 'state', ph: this.ph, mode: this.mode, dur: this.dur, lives: this.lives, seed: this.seed, left: Math.max(0, this.endAt - Date.now()), issue: this.issue(),
       players: this.p.map(p => ({ id: p.id, name: p.name, team: p.team, sig: p.sig, hp: p.hp, ar: p.ar, med: p.med, out: p.out, alive: p.alive, back: p.alive ? 0 : Math.max(0, p.backAt - Date.now()), k: p.k, d: p.d, on: p.on, ready: p.ready, host: p.host })) };
   }
   push() { this.out(null, this.state()); }
@@ -89,7 +89,7 @@ export class Host {
   start() {
     this.gid++; this.ph = 'count'; this.endAt = Date.now() + 5000;
     for (const p of this.p) Object.assign(p, { hp: HP, ar: 0, med: 0, own: new Set(['pistol']), out: 0, alive: true, backAt: 0, k: 0, d: 0, shield: 0, last: 0 });
-    this.spots = []; this.out_ = 0;
+    this.spots = []; this.out_ = 0; this.seed = 1 + Math.floor(Math.random() * 2 ** 31);
     this.push();
     this.later(() => { this.ph = 'play'; this.endAt = Date.now() + this.dur * 60000; this.push(); this.later(() => this.end(), this.dur * 60000); }, 5000);
   }
@@ -108,19 +108,19 @@ export class Host {
   }
   // une seule vie : le match s'arrête quand il ne reste qu'une équipe debout
   last() { if (new Set(this.p.filter(p => p.alive && (p.on || p.host)).map(p => p.team)).size < 2) this.later(() => this.end(), 2500); }
-  // Butin : un objet réel est reconnu par son type et sa couleur. Une fois ouvert, il est vide pour tout le monde pendant 1 min.
+  // Butin : un objet réel est reconnu par son type et sa couleur. Une fois ramassé, il est vide pour tout le monde pendant 1 min.
   loot(me, d) {
     if (this.ph !== 'play' || !me.alive || !Object.hasOwn(SPOTS, d.c) || !Array.isArray(d.sig) || d.sig.length !== BINS || !d.sig.every(v => Number.isFinite(v) && v >= 0 && v <= 1)) return;
     const now = Date.now(), c = +d.c, sig = normalize(d.sig).map(v => +v.toFixed(3)); this.spots = this.spots.filter(s => s.until > now);
     if (this.spots.some(s => s.c === c && distance(s.sig, sig) < SAME)) return this.out(me.conn, { t: 'empty' });
-    if (now - (me.lootAt || 0) < 700) return; me.lootAt = now;
+    if (now - (me.lootAt || 0) < 400) return;
+    // le joueur dit quelle rotation il voyait ; une de décalage est normale au moment du changement
+    const cur = Math.floor((this.dur * 60000 - (this.endAt - now)) / ROUND), n = Number.isInteger(d.n) && d.n >= 0 && Math.abs(d.n - cur) < 2 ? d.n : cur, item = lootAt(this.seed, c, n);
+    if (item === 'med' ? me.med >= MEDS : item === 'armor' && me.ar >= ARMOR) return this.out(me.conn, { t: 'full', item });
+    if (item === 'med') me.med++; else if (item === 'armor') me.ar = ARMOR; else if (item !== 'ammo') me.own.add(item.slice(2));
+    me.lootAt = now;
     this.spots.push({ c, sig, until: now + REFILL }); if (this.spots.length > 40) this.spots.shift();
-    const items = [], r = Math.random(), miss = ORDER.filter(w => w !== 'pistol' && !me.own.has(w)), first = me.own.size === 1;
-    if ((first && r < .7) || r < .4) { const w = (miss.length ? miss : ORDER.slice(1))[Math.floor(Math.random() * (miss.length || 4))]; me.own.add(w); items.push('w:' + w); }
-    else if (r < .7 && me.med < MEDS) { me.med++; items.push('med'); }
-    else if (me.ar < ARMOR) { me.ar = ARMOR; items.push('armor'); }
-    items.push('ammo');
-    this.out(me.conn, { t: 'loot', items }); this.push(); this.out(null, { t: 'spots', l: this.spots.map(s => ({ c: s.c, sig: s.sig, left: s.until - now })) });
+    this.out(me.conn, { t: 'loot', item }); this.push(); this.out(null, { t: 'spots', l: this.spots.map(s => ({ c: s.c, sig: s.sig, left: s.until - now })) });
   }
   end() { if (this.ph !== 'play') return; this.gid++; this.timers.forEach(clearTimeout); this.timers.clear(); this.ph = 'end'; this.endAt = 0; this.push(); }
   close() { this.gid++; this.timers.forEach(clearTimeout); this.timers.clear(); }
